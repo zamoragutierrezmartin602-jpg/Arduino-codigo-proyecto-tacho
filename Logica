@@ -1,0 +1,165 @@
+// Librería necesaria para poder enviar las señales correctas al servomotor
+#include <Servo.h>
+
+// ==========================================
+// 1. CONFIGURACIÓN DE PINES Y CONSTANTES
+// ==========================================
+// Usamos 'const int' para proteger los valores (no pueden cambiar por error) 
+// y optimizar la memoria del Arduino.
+const int TRIG_PIN = 9;              // Pin que emite el pulso ultrasónico
+const int ECHO_PIN = 10;             // Pin que recibe el rebote del sonido
+const int SERVO_PIN = 3;             // Pin de señal para el servomotor SG90
+const int LED_PIN = 4;               // Pin para el LED indicador de estado
+
+const int DISTANCIA_UMBRAL = 20;     // Distancia máxima en cm para que el tacho detecte una mano
+const int ANGULO_CERRADO = 0;        // Grados del servo cuando la tapa está en reposo
+const int ANGULO_ABIERTO = 110;      // Grados del servo para abrir la tapa (ajustar según la mecánica)
+
+// Usamos 'unsigned long' porque la función millis() devuelve números muy grandes.
+// Si usáramos 'int', el tiempo se desbordaría y fallaría a los pocos segundos.
+const unsigned long TIEMPO_ESPERA = 3000; // Tiempo en milisegundos (3 seg) que la tapa espera antes de cerrar
+
+// ==========================================
+// 2. MÁQUINA DE ESTADOS Y VARIABLES
+// ==========================================
+// 'enum' crea un tipo de dato propio. Esto evita usar números sueltos (0, 1, 2) 
+// y hace que el código sea legible para humanos.
+enum EstadoTacho { ESPERANDO, ABRIENDO, MANTENIENDO_ABIERTO, CERRANDO };
+
+// Variable que rastrea en qué estado exacto se encuentra el sistema en todo momento
+EstadoTacho estadoActual = ESPERANDO;
+
+Servo servoTapa;                     // Creamos el "objeto" servo para controlarlo
+unsigned long tiempoApertura = 0;    // Variable para guardar el cronómetro al abrir la tapa
+
+// ==========================================
+// 3. FUNCIÓN SETUP (Se ejecuta solo una vez al encender)
+// ==========================================
+void setup() {
+  Serial.begin(9600);                // Iniciamos comunicación serial (útil para depurar en PC si hace falta)
+  
+  pinMode(TRIG_PIN, OUTPUT);         // El Trigger "grita" el sonido (Salida)
+  pinMode(ECHO_PIN, INPUT);          // El Echo "escucha" el rebote (Entrada)
+  pinMode(LED_PIN, OUTPUT);          // El LED emite luz (Salida)
+  
+  servoTapa.attach(SERVO_PIN);       // Vinculamos el objeto servo al pin 3
+  servoTapa.write(ANGULO_CERRADO);   // Forzamos la tapa a estar cerrada al prender el Arduino por seguridad
+  
+  actualizarIndicadores(ESPERANDO);  // Apagamos el LED al iniciar
+}
+
+// ==========================================
+// 4. BUCLE PRINCIPAL (Lógica de Estados sin bloqueos)
+// ==========================================
+void loop() {
+  // 1. Fase de Lectura: Sensamos el entorno en cada ciclo
+  float distanciaActual = leerDistancia();
+  
+  // Condición lógica booleana: ¿Hay alguien a menos de 20cm (y que no sea un error de 0cm)?
+  bool hayAlguien = (distanciaActual > 0 && distanciaActual <= DISTANCIA_UMBRAL);
+
+  // 2. Fase de Decisión: Evaluamos qué hacer según el estado actual
+  switch (estadoActual) {
+    
+    // Si la tapa está cerrada y esperando...
+    case ESPERANDO:
+      if (hayAlguien) {
+        estadoActual = ABRIENDO;      // Cambiamos el estado (en el próximo ciclo se abrirá)
+      }
+      break;
+
+    // Si toca abrir la tapa...
+    case ABRIENDO:
+      moverTapa(ABRIENDO);            // Mandamos la señal física al servo
+      actualizarIndicadores(ABRIENDO);// Encendemos el LED
+      tiempoApertura = millis();      // "Anotamos" el tiempo exacto en que se abrió usando el reloj interno
+      estadoActual = MANTENIENDO_ABIERTO; // Pasamos a modo espera
+      break;
+
+    // Si la tapa ya está abierta y esperando a que te vayas...
+    case MANTENIENDO_ABIERTO:
+      // Reiniciamos el cronómetro constantemente si tu mano sigue ahí
+      if (hayAlguien) {
+        tiempoApertura = millis();
+      }
+      
+      // Matemática de tiempo: Tiempo actual - Tiempo anotado. 
+      // Si la diferencia es mayor a 3000ms, y nadie interrumpió, cerramos.
+      // ¡Esto reemplaza al delay() y permite multitarea!
+      if (millis() - tiempoApertura >= TIEMPO_ESPERA) {
+        estadoActual = CERRANDO;
+      }
+      break;
+
+    // Si toca cerrar la tapa...
+    case CERRANDO:
+      moverTapa(CERRANDO);            // Mandamos la señal de cierre al servo
+      actualizarIndicadores(CERRANDO);// Apagamos el LED
+      estadoActual = ESPERANDO;       // Volvemos al inicio del ciclo vital
+      break;
+  }
+}
+
+// ==========================================
+// 5. FUNCIONES DE ABSTRACCIÓN Y PROCESAMIENTO
+// ==========================================
+
+// Función que lee el sensor 5 veces y aplica un Filtro de Mediana Matemático
+// Esto evita que lecturas falsas ("ruido" del sensor barato) abran la tapa solas.
+float leerDistancia() {
+  const int NUM_LECTURAS = 5;
+  float lecturas[NUM_LECTURAS];
+
+  // Tomamos 5 muestras rápidas
+  for (int i = 0; i < NUM_LECTURAS; i++) {
+    // Secuencia técnica para disparar el sensor HC-SR04
+    digitalWrite(TRIG_PIN, LOW);
+    delayMicroseconds(2);
+    digitalWrite(TRIG_PIN, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(TRIG_PIN, LOW);
+
+    // pulseIn mide cuánto tarda en volver el sonido. 
+    // El '30000' es un timeout para evitar que el Arduino se congele si el sonido se pierde.
+    long duracion = pulseIn(ECHO_PIN, HIGH, 30000); 
+    
+    // Fórmula física: Distancia = (Tiempo * Velocidad del Sonido) / 2 (ida y vuelta)
+    lecturas[i] = duracion * 0.034 / 2.0;
+    
+    // Retardo técnico mínimo requerido por el sensor para que los ecos no choquen
+    delay(10); 
+  }
+
+  // Algoritmo de ordenamiento "Bubble Sort": Ordena los 5 valores de menor a mayor
+  for (int i = 0; i < NUM_LECTURAS - 1; i++) {
+    for (int j = 0; j < NUM_LECTURAS - i - 1; j++) {
+      if (lecturas[j] > lecturas[j + 1]) {
+        float temp = lecturas[j];
+        lecturas[j] = lecturas[j + 1];
+        lecturas[j + 1] = temp;
+      }
+    }
+  }
+
+  // Retornamos el valor del medio exacto (índice 2). 
+  // Así ignoramos si hubo picos de ruido (ej: 0cm o 3000cm) en los extremos.
+  return lecturas[NUM_LECTURAS / 2]; 
+}
+
+// Función exclusiva para encapsular la lógica del movimiento mecánico
+void moverTapa(EstadoTacho estado) {
+  if (estado == ABRIENDO) {
+    servoTapa.write(ANGULO_ABIERTO);
+  } else if (estado == CERRANDO) {
+    servoTapa.write(ANGULO_CERRADO);
+  }
+}
+
+// Función exclusiva para encapsular las señales visuales/auditivas
+void actualizarIndicadores(EstadoTacho estado) {
+  if (estado == ESPERANDO) {
+    digitalWrite(LED_PIN, LOW);   // Apaga LED si está inactivo
+  } else {
+    digitalWrite(LED_PIN, HIGH);  // Enciende LED durante todo el proceso activo
+  }
+}
